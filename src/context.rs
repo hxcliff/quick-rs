@@ -6,7 +6,6 @@ use crate::{
 use quickjs_sys as sys;
 use std::{
     ffi::{c_int, c_void, CString},
-    mem::ManuallyDrop,
     rc::{Rc, Weak},
 };
 
@@ -130,28 +129,12 @@ impl Context {
     }
 
     pub fn make_buffer<T: Number + Clone>(&self, data: impl AsRef<[T]>) -> Result<Value, Error> {
-        unsafe extern "C" fn free<T>(
-            _: *mut sys::JSRuntime,
-            opaque: *mut c_void,
-            ptr: *mut c_void,
-        ) {
-            let capacity = opaque as usize;
-            drop(unsafe { Vec::from_raw_parts(ptr.cast::<T>(), capacity, capacity) });
-        }
-
-        let mut buf = ManuallyDrop::new(data.as_ref().to_vec());
-        let len = buf.len() * std::mem::size_of::<T>();
-        let cap = buf.capacity();
-
+        // 由 QuickJS 自己的分配器复制一份：内存归 JS 运行时管理（会跟着 mimalloc / psram 走），
+        // 也不用再实现 JSReallocArrayBufferDataFunc 的 realloc 语义（transfer() 会改变长度）。
+        let data = data.as_ref();
+        let len = std::mem::size_of_val(data);
         let raw = unsafe {
-            sys::JS_NewArrayBuffer(
-                self.as_raw(),
-                buf.as_mut_ptr().cast::<u8>(),
-                len,
-                Some(free::<T>),
-                cap as *mut c_void,
-                false,
-            )
+            sys::JS_NewArrayBufferCopy(self.as_raw(), data.as_ptr().cast::<u8>(), len)
         };
         self.check(Value::from_raw(self.clone(), raw))
     }

@@ -67,7 +67,7 @@ impl RuntimeState {
 }
 
 pub(crate) unsafe extern "C" fn interrupt_handler(
-    _rt: *mut sys::JSRuntime,
+    _ctx: *mut sys::JSContext,
     opaque: *mut c_void,
 ) -> c_int {
     let state = unsafe { &*(opaque as *const RuntimeState) };
