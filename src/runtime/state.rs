@@ -10,7 +10,7 @@ use std::{
     ffi::c_void,
     os::raw::c_int,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -74,17 +74,51 @@ pub(crate) unsafe extern "C" fn interrupt_handler(
     state.interrupt.triggered() as c_int
 }
 
+/// 截止时间（相对 origin 的纳秒，0 表示没有）。
+/// 有 64 位原子量的平台用 `AtomicU64`；xtensa（ESP32）等没有的平台退回 `Mutex<u64>`。
+#[cfg(target_has_atomic = "64")]
+struct Deadline(std::sync::atomic::AtomicU64);
+
+#[cfg(target_has_atomic = "64")]
+impl Deadline {
+    fn new(v: u64) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(v))
+    }
+    fn load(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+    fn store(&self, v: u64) {
+        self.0.store(v, Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+struct Deadline(std::sync::Mutex<u64>);
+
+#[cfg(not(target_has_atomic = "64"))]
+impl Deadline {
+    fn new(v: u64) -> Self {
+        Self(std::sync::Mutex::new(v))
+    }
+    fn load(&self) -> u64 {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn store(&self, v: u64) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = v;
+    }
+}
+
 struct InterruptState {
     cancelled: AtomicBool,
     origin: Instant,
-    deadline: AtomicU64,
+    deadline: Deadline,
 }
 
 impl InterruptState {
     fn new() -> Self {
         InterruptState {
             cancelled: AtomicBool::new(false),
-            deadline: AtomicU64::new(0),
+            deadline: Deadline::new(0),
             origin: Instant::now(),
         }
     }
@@ -95,11 +129,11 @@ impl InterruptState {
             Some(d) => (self.origin.elapsed().saturating_add(d).as_nanos() as u64).max(1),
             None => 0,
         };
-        self.deadline.store(deadline, Ordering::Relaxed);
+        self.deadline.store(deadline);
     }
 
     fn clear(&self) {
-        self.deadline.store(0, Ordering::Relaxed);
+        self.deadline.store(0);
     }
 
     fn cancel(&self) {
@@ -110,7 +144,7 @@ impl InterruptState {
         if self.cancelled.load(Ordering::Relaxed) {
             return true;
         }
-        let deadline = self.deadline.load(Ordering::Relaxed);
+        let deadline = self.deadline.load();
         deadline != 0 && self.origin.elapsed().as_nanos() as u64 >= deadline
     }
 }

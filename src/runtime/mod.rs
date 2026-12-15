@@ -52,6 +52,67 @@ extern "C" fn rust_usable_size(ptr: *const c_void) -> usize {
     unsafe { libmimalloc_sys::mi_usable_size(ptr) }
 }
 
+#[cfg(all(feature = "mimalloc", feature = "psram"))]
+compile_error!("`mimalloc` 和 `psram` 只能二选一");
+
+/// ESP-IDF：JS 堆全部分配在 PSRAM。
+///
+/// ESP-IDF 默认把小块 malloc 放进内部 RAM，QuickJS 大量小对象会很快耗尽内部 RAM，
+/// 所以通过 `JS_NewRuntime2` 换成 `heap_caps_*(MALLOC_CAP_SPIRAM)`。
+#[cfg(feature = "psram")]
+mod psram {
+    use super::sys;
+    use std::ffi::c_void;
+
+    const MALLOC_CAP_8BIT: u32 = 1 << 2;
+    const MALLOC_CAP_SPIRAM: u32 = 1 << 10;
+    const CAPS: u32 = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+
+    extern "C" {
+        fn heap_caps_malloc(size: usize, caps: u32) -> *mut c_void;
+        fn heap_caps_calloc(n: usize, size: usize, caps: u32) -> *mut c_void;
+        fn heap_caps_realloc(ptr: *mut c_void, size: usize, caps: u32) -> *mut c_void;
+        fn heap_caps_free(ptr: *mut c_void);
+        fn heap_caps_get_allocated_size(ptr: *mut c_void) -> usize;
+    }
+
+    extern "C" fn calloc(_: *mut c_void, count: usize, size: usize) -> *mut c_void {
+        // SAFETY: 直接转发给 ESP-IDF 的堆分配器。
+        unsafe { heap_caps_calloc(count, size, CAPS) }
+    }
+
+    extern "C" fn malloc(_: *mut c_void, size: usize) -> *mut c_void {
+        // SAFETY: 同上。
+        unsafe { heap_caps_malloc(size, CAPS) }
+    }
+
+    extern "C" fn free(_: *mut c_void, ptr: *mut c_void) {
+        // SAFETY: ptr 来自上面的 heap_caps_* 分配（或为空）。
+        unsafe { heap_caps_free(ptr) }
+    }
+
+    extern "C" fn realloc(_: *mut c_void, ptr: *mut c_void, size: usize) -> *mut c_void {
+        // SAFETY: 同上。
+        unsafe { heap_caps_realloc(ptr, size, CAPS) }
+    }
+
+    extern "C" fn usable_size(ptr: *const c_void) -> usize {
+        if ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: ptr 来自 heap_caps_* 分配。
+        unsafe { heap_caps_get_allocated_size(ptr.cast_mut()) }
+    }
+
+    pub(super) static MF: sys::JSMallocFunctions = sys::JSMallocFunctions {
+        js_calloc: Some(calloc),
+        js_malloc: Some(malloc),
+        js_free: Some(free),
+        js_realloc: Some(realloc),
+        js_malloc_usable_size: Some(usable_size),
+    };
+}
+
 #[cfg(feature = "mimalloc")]
 static MF: sys::JSMallocFunctions = sys::JSMallocFunctions {
     js_calloc: Some(rust_calloc),
@@ -145,7 +206,9 @@ impl Runtime {
         let raw = unsafe {
             #[cfg(feature = "mimalloc")]
             let raw = sys::JS_NewRuntime2(&MF as *const _, ptr::null_mut());
-            #[cfg(not(feature = "mimalloc"))]
+            #[cfg(feature = "psram")]
+            let raw = sys::JS_NewRuntime2(&psram::MF as *const _, ptr::null_mut());
+            #[cfg(not(any(feature = "mimalloc", feature = "psram")))]
             let raw = sys::JS_NewRuntime();
 
             if heap != 0 {

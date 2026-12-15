@@ -9,6 +9,8 @@ members = ["quickjs-sys"]
 [features]
 default = ["mimalloc", "async"]
 mimalloc = ["dep:libmimalloc-sys"]
+# ESP-IDF：JS 堆放 PSRAM（与 mimalloc 互斥）
+psram = []
 async = ["dep:futures-util", "dep:futures-timer"]
 
 [dependencies]

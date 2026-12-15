@@ -34,6 +34,19 @@ fn main() {
         "windows" if target_env == "msvc" => {
             binding = binding.clang_arg(format!("--target={target}"));
         }
+        // ESP-IDF（xtensa / riscv32）：bindgen 必须按 32 位目标解析头文件，
+        // 否则 JSValue（32 位下是 NaN boxing 的 u64）、size_t 等布局都会错。
+        "espidf" => {
+            let gcc = espidf_gcc(&target);
+            let clang_target = if target_arch == "xtensa" { "xtensa" } else { "riscv32" };
+            binding = binding.clang_arg("-target").clang_arg(clang_target);
+            if let Some(sysroot) = gcc_output(&gcc, &["-print-sysroot"]) {
+                binding = binding.clang_arg(format!("--sysroot={}", sysroot.trim()));
+            }
+            for dir in gcc_include_dirs(&gcc) {
+                binding = binding.clang_arg(format!("-isystem{dir}"));
+            }
+        }
         _ => {}
     }
 
@@ -75,8 +88,25 @@ fn main() {
         .flag_if_supported("-Wno-maybe-uninitialized")
         .flag_if_supported("-Wno-format-truncation")
         .flag_if_supported("-Wno-format-zero-length")
-        .flag_if_supported("-funsigned-char")
-        .opt_level(3);
+        .flag_if_supported("-funsigned-char");
+
+    if target_os == "espidf" {
+        // 单片机上 Flash 比速度更紧：按体积优化。
+        // xtensa 的 call 指令跳转范围有限，大代码必须用 -mlongcalls（ESP-IDF 默认也开）。
+        // 不要 -fPIC：否则 QuickJS 里带指针的 const 表（各种 *_funcs）会进 .data.rel.ro，
+        // 被 ESP-IDF 的链接脚本放到内部 RAM（约 12KB），而不是 Flash。
+        cc.compiler(espidf_gcc(&target)).opt_level_str("s").pic(false);
+        // newlib 只在 <alloca.h> 里声明 alloca，而 quickjs.c 只在 __sun 下才包含它
+        cc.define("alloca", "__builtin_alloca");
+        // xtensa newlib 的 int32_t/uint32_t 是 long，调试打印里的 %d/%x 会报一堆
+        // -Wformat 警告（两者同为 32 位，无实际问题），和乐鑫官方 quickjs-ng 组件一样关掉。
+        cc.flag("-Wno-format");
+        if target_arch == "xtensa" {
+            cc.flag("-mlongcalls");
+        }
+    } else {
+        cc.opt_level(3);
+    }
 
     if env::var("PROFILE").as_deref() == Ok("release") {
         cc.define("NDEBUG", None);
@@ -99,6 +129,48 @@ fn main() {
     }
 
     cc.compile(LIB_NAME);
+}
+
+/// ESP-IDF 的 GCC：优先用 `CC_<target>` 环境变量，否则按芯片推断（xtensa-esp32s3-elf-gcc 等）。
+/// 注意 cc-rs 默认会选通用的 xtensa-esp-elf-gcc，它不带芯片配置，所以这里显式指定。
+fn espidf_gcc(target: &str) -> String {
+    let key = format!("CC_{}", target.replace('-', "_"));
+    println!("cargo:rerun-if-env-changed={key}");
+    if let Ok(cc) = env::var(&key) {
+        return cc;
+    }
+    let chip = target.split('-').nth(1).unwrap_or("esp32");
+    if target.starts_with("xtensa") {
+        format!("xtensa-{chip}-elf-gcc")
+    } else {
+        "riscv32-esp-elf-gcc".to_string()
+    }
+}
+
+fn gcc_output(gcc: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(gcc).args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// GCC 的系统头文件搜索路径（newlib 等），交给 bindgen 用。
+fn gcc_include_dirs(gcc: &str) -> Vec<String> {
+    let Ok(output) = Command::new(gcc)
+        .args(["-E", "-Wp,-v", "-xc", "/dev/null"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stderr
+        .lines()
+        .skip_while(|l| !l.starts_with("#include <...>"))
+        .skip(1)
+        .take_while(|l| !l.starts_with("End of search list"))
+        .map(|l| l.trim().to_string())
+        .collect()
 }
 
 fn apple_sdk_path(sdk: &str) -> Option<String> {
