@@ -133,9 +133,8 @@ impl Context {
         // 也不用再实现 JSReallocArrayBufferDataFunc 的 realloc 语义（transfer() 会改变长度）。
         let data = data.as_ref();
         let len = std::mem::size_of_val(data);
-        let raw = unsafe {
-            sys::JS_NewArrayBufferCopy(self.as_raw(), data.as_ptr().cast::<u8>(), len)
-        };
+        let raw =
+            unsafe { sys::JS_NewArrayBufferCopy(self.as_raw(), data.as_ptr().cast::<u8>(), len) };
         self.check(Value::from_raw(self.clone(), raw))
     }
 
@@ -154,33 +153,55 @@ impl Context {
 
     pub(crate) fn catch(&self) -> Exception {
         let raw = unsafe { sys::JS_GetException(self.as_raw()) };
-        let value = Value::from_raw(self.clone(), raw);
-        let value = value.borrow();
-
-        let field = |key: &str| {
-            let v = value.get_property_raw(key);
-            if v.tag() == sys::JS_TAG_UNDEFINED || v.tag() == sys::JS_TAG_NULL {
-                String::new()
-            } else {
-                v.borrow().to_string().unwrap_or_default()
-            }
-        };
-
-        let name = field("name");
-        let mut message = field("message");
-        let stack = field("stack");
-
-        if name.is_empty() && message.is_empty() {
-            message = value.to_string().unwrap_or_default();
-        }
-
-        Exception {
-            name,
-            message,
-            stack,
-        }
+        exception_of(&Value::from_raw(self.clone(), raw))
     }
 
+    /// 模块求值的结果：quickjs-ng 支持模块顶层 await，`JS_EvalFunction` 对模块返回一个 Promise，
+    /// 顶层代码抛错、被中断都体现为这个 Promise 被拒绝，而不是返回异常。
+    ///
+    /// 先跑完已经排队的微任务（顶层 await 的值已就绪时，模块在这里跑完），再看 Promise：
+    /// 被拒绝就按 [`Context::check`] 的口径转成 `Interrupted` / `Exception`；
+    /// 仍在等待（等计时器等真正的异步结果）不算失败，由调用方拿 `Module::evaluation` 自己等。
+    pub(crate) fn settle_evaluation(&self, evaluation: &Value) -> Result<(), Error> {
+        let raw = self.as_raw();
+        let state = || unsafe { sys::JS_PromiseState(raw, evaluation.raw()) };
+
+        let rt = self.runtime().as_raw();
+        while state() == sys::JSPromiseStateEnum_JS_PROMISE_PENDING
+            && unsafe { sys::JS_IsJobPending(rt) }
+        {
+            let mut job_ctx: *mut sys::JSContext = std::ptr::null_mut();
+            if unsafe { sys::JS_ExecutePendingJob(rt, &mut job_ctx) } < 0 {
+                let job_ctx = unsafe { Context::from_opaque(job_ctx) };
+                if self.runtime().state().interrupt_triggered() {
+                    if let Some(ctx) = job_ctx {
+                        let _ = ctx.catch();
+                    }
+                    return Err(Error::Interrupted);
+                }
+                // 别的 Promise 的回调抛的错：本模块的失败会体现在它自己的 Promise 上，
+                // 这里照事件循环的做法记一笔
+                if let Some(ctx) = job_ctx {
+                    log::error!("{}", ctx.catch());
+                }
+            }
+        }
+
+        if state() != sys::JSPromiseStateEnum_JS_PROMISE_REJECTED {
+            return Ok(());
+        }
+
+        // 原因已经交给调用方，标记为已处理，免得宿主的未处理拒绝追踪再报一次
+        unsafe { sys::JS_PromiseMarkAsHandled(raw, evaluation.raw()) };
+        if self.runtime().state().interrupt_triggered() {
+            return Err(Error::Interrupted);
+        }
+        let reason = unsafe { sys::JS_PromiseResult(raw, evaluation.raw()) };
+        Err(Error::Exception(exception_of(&Value::from_raw(
+            self.clone(),
+            reason,
+        ))))
+    }
     pub(crate) fn throw(&self, message: &str) -> sys::JSValue {
         let ctx = self.as_raw();
 
@@ -226,5 +247,33 @@ impl Context {
             Value::from_raw(self.clone(), args[0]),
             Value::from_raw(self.clone(), args[1]),
         ))
+    }
+}
+
+/// 把一个被抛出的 JS 值（Error 对象或任意值）整理成 [`Exception`]。
+fn exception_of(value: &Value) -> Exception {
+    let value = value.borrow();
+
+    let field = |key: &str| {
+        let v = value.get_property_raw(key);
+        if v.tag() == sys::JS_TAG_UNDEFINED || v.tag() == sys::JS_TAG_NULL {
+            String::new()
+        } else {
+            v.borrow().to_string().unwrap_or_default()
+        }
+    };
+
+    let name = field("name");
+    let mut message = field("message");
+    let stack = field("stack");
+
+    if name.is_empty() && message.is_empty() {
+        message = value.to_string().unwrap_or_default();
+    }
+
+    Exception {
+        name,
+        message,
+        stack,
     }
 }
