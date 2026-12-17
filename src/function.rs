@@ -85,12 +85,11 @@ unsafe extern "C" fn trampoline(
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| call(&ctx, this_ref, &args)));
     match outcome {
         Ok(Ok(value)) => value.into_raw(),
-        Ok(Err(err)) => ctx.throw(&err.to_string()),
+        Ok(Err(err)) => ctx.rethrow(err),
         Err(_) => ctx.throw("rust callback panicked"),
     }
 }
 
-#[cfg(feature = "async")]
 mod closure {
     use super::*;
     use std::{ptr, sync::OnceLock};
@@ -190,11 +189,10 @@ mod closure {
         let outcome = panic::catch_unwind(AssertUnwindSafe(|| call(&ctx, this, &args)));
         match outcome {
             Ok(Ok(value)) => value.into_raw(),
-            Ok(Err(err)) => ctx.throw(&err.to_string()),
+            Ok(Err(err)) => ctx.rethrow(err),
             Err(_) => ctx.throw("rust closure panicked"),
         }
     }
 }
 
-#[cfg(feature = "async")]
 pub(crate) use closure::register_class as register_closure_class;

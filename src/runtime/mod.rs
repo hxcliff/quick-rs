@@ -185,6 +185,7 @@ pub(crate) struct RuntimeInner {
 
 impl Drop for RuntimeInner {
     fn drop(&mut self) {
+        self.state.release_thrown(self.raw);
         unsafe {
             sys::JS_FreeRuntime(self.raw);
             if !self.loader.is_null() {
@@ -218,7 +219,6 @@ impl Runtime {
                 sys::JS_SetMaxStackSize(raw, stack);
             }
 
-            #[cfg(feature = "async")]
             crate::function::register_closure_class(raw);
 
             raw

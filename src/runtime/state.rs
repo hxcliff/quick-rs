@@ -18,6 +18,11 @@ use std::{
 
 pub(crate) struct RuntimeState {
     claxxs: RefCell<HashMap<TypeId, sys::JSClassID>>,
+    /// 最近一次被 Rust 接住的 JS 异常原值与它的编号。只留一个：宿主函数把错误原样往回传时
+    /// 中间不会再接住别的异常；真被顶掉了，回抛退回成普通 Error，不会抛错值。
+    /// 存原始 JSValue 而不是 `Value`：`Value` 持有运行时，放在这里会成环。
+    thrown: RefCell<Option<(u64, sys::JSValue)>>,
+    thrown_seq: std::cell::Cell<u64>,
     interrupt: Arc<InterruptState>,
     #[cfg(feature = "async")]
     async_state: Cell<*const AsyncState>,
@@ -27,6 +32,8 @@ impl RuntimeState {
     pub(crate) fn new() -> Self {
         RuntimeState {
             claxxs: RefCell::new(HashMap::new()),
+            thrown: RefCell::new(None),
+            thrown_seq: std::cell::Cell::new(0),
             interrupt: Arc::new(InterruptState::new()),
             #[cfg(feature = "async")]
             async_state: Cell::new(std::ptr::null()),
@@ -40,6 +47,35 @@ impl RuntimeState {
     pub(crate) fn interrupt(&self, timeout: Option<Duration>) -> Interrupt {
         self.interrupt.renew(timeout);
         Interrupt(self.interrupt.clone())
+    }
+
+    /// 收下一个异常原值（接管它的引用），返回编号。之前收着的那个释放掉。
+    pub(crate) fn keep_thrown(&self, rt: *mut sys::JSRuntime, value: sys::JSValue) -> u64 {
+        let id = self.thrown_seq.get().wrapping_add(1);
+        self.thrown_seq.set(id);
+        if let Some((_, old)) = self.thrown.replace(Some((id, value))) {
+            unsafe { sys::JS_FreeValueRT(rt, old) };
+        }
+        id
+    }
+
+    /// 按编号取回异常原值（交出引用）。被顶掉了就是 `None`。
+    pub(crate) fn take_thrown(&self, id: u64) -> Option<sys::JSValue> {
+        let mut slot = self.thrown.borrow_mut();
+        match *slot {
+            Some((kept, value)) if kept == id => {
+                *slot = None;
+                Some(value)
+            }
+            _ => None,
+        }
+    }
+
+    /// 运行时释放前调用：放掉还收着的异常原值。
+    pub(crate) fn release_thrown(&self, rt: *mut sys::JSRuntime) {
+        if let Some((_, value)) = self.thrown.borrow_mut().take() {
+            unsafe { sys::JS_FreeValueRT(rt, value) };
+        }
     }
 
     pub(crate) fn interrupt_triggered(&self) -> bool {

@@ -153,7 +153,15 @@ impl Context {
 
     pub(crate) fn catch(&self) -> Exception {
         let raw = unsafe { sys::JS_GetException(self.as_raw()) };
-        exception_of(&Value::from_raw(self.clone(), raw))
+        let thrown = Value::from_raw(self.clone(), raw);
+        let mut exception = exception_of(&thrown);
+        let runtime = self.runtime();
+        exception.thrown = Some(
+            runtime
+                .state()
+                .keep_thrown(runtime.as_raw(), thrown.into_raw()),
+        );
+        exception
     }
 
     /// 模块求值的结果：quickjs-ng 支持模块顶层 await，`JS_EvalFunction` 对模块返回一个 Promise，
@@ -202,9 +210,34 @@ impl Context {
             reason,
         ))))
     }
-    pub(crate) fn throw(&self, message: &str) -> sys::JSValue {
+    /// 把宿主函数的错误交还给 JS：
+    /// - JS 自己抛出、还没被别的异常顶掉的，原样重新抛出（保留类型与自定义字段）；
+    /// - 执行被中断时抛不可捕获的错误：JS 的 try/catch 拦不住，执行预算不会被绕过；
+    /// - 其余错误包成普通 Error。
+    pub(crate) fn rethrow(&self, error: Error) -> sys::JSValue {
         let ctx = self.as_raw();
+        match error {
+            Error::Exception(Exception {
+                thrown: Some(id),
+                ref message,
+                ..
+            }) => match self.runtime().state().take_thrown(id) {
+                Some(thrown) => unsafe { sys::JS_Throw(ctx, thrown) },
+                None => self.throw(message),
+            },
+            Error::Interrupted => {
+                let error = self.error_object("interrupted");
+                unsafe {
+                    sys::JS_SetUncatchableError(ctx, error);
+                    sys::JS_Throw(ctx, error)
+                }
+            }
+            other => self.throw(&other.to_string()),
+        }
+    }
 
+    fn error_object(&self, message: &str) -> sys::JSValue {
+        let ctx = self.as_raw();
         let error = unsafe { sys::JS_NewError(ctx) };
         if let Ok(msg) = self.make_string(message) {
             let atom = value::new_atom(ctx, "message");
@@ -213,8 +246,12 @@ impl Context {
                 value::free_atom(ctx, atom);
             }
         }
+        error
+    }
 
-        unsafe { sys::JS_Throw(ctx, error) }
+    pub(crate) fn throw(&self, message: &str) -> sys::JSValue {
+        let error = self.error_object(message);
+        unsafe { sys::JS_Throw(self.as_raw(), error) }
     }
 
     pub(crate) unsafe fn from_opaque(raw: *mut sys::JSContext) -> Option<Context> {
@@ -275,5 +312,6 @@ fn exception_of(value: &Value) -> Exception {
         name,
         message,
         stack,
+        thrown: None,
     }
 }

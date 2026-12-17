@@ -6,6 +6,9 @@ pub struct Exception {
     pub name: String,
     pub message: String,
     pub stack: String,
+    /// JS 抛出的原值在运行时里的编号（见 `RuntimeState::keep_thrown`）。宿主函数把这个错误
+    /// 原样返回时，按编号取回原值重新抛出，JS 侧的 `instanceof`、自定义字段都还在。
+    pub(crate) thrown: Option<u64>,
 }
 
 impl Display for Exception {
